@@ -327,6 +327,7 @@
 		gpios = <&gpio0 RK_PD3 GPIO_ACTIVE_HIGH>;
 		pinctrl-names = "default";
 		pinctrl-0 = <&pcie_m2_pwren>;
+		regulator-boot-on;
 		regulator-name = "vcc3v3_m2_keym";
 		regulator-min-microvolt = <3300000>;
 		regulator-max-microvolt = <3300000>;
