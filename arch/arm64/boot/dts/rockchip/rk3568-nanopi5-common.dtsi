@@ -277,6 +277,10 @@
 };
 
 &gpu {
+	compatible = "rockchip,rk3568-mali", "arm,mali-bifrost";
+	clocks = <&scmi_clk 1>, <&cru CLK_GPU>;
+	clock-names = "gpu", "bus";
+	interrupt-names = "gpu", "mmu", "job";
 	mali-supply = <&vdd_gpu>;
 	status = "okay";
 };
