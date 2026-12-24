@@ -13,6 +13,7 @@
 #include <drm/drm_flip_work.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_gem_framebuffer_helper.h>
+#include <drm/drm_plane.h>
 #include <drm/drm_plane_helper.h>
 #include <drm/drm_probe_helper.h>
 
@@ -9417,8 +9418,6 @@ static void vop2_post_config(struct drm_crtc *crtc)
 			to_rockchip_crtc_state(crtc->state);
 	struct vop2_video_port *vp = to_vop2_video_port(crtc);
 	struct vop2 *vop2 = vp->vop2;
-	const struct vop2_data *vop2_data = vop2->data;
-	const struct vop2_video_port_data *vp_data = &vop2_data->vp[vp->id];
 	struct drm_display_mode *mode = &crtc->state->adjusted_mode;
 	u16 vtotal = mode->crtc_vtotal;
 	u16 hdisplay = mode->crtc_hdisplay;
@@ -9459,11 +9458,30 @@ static void vop2_post_config(struct drm_crtc *crtc)
 		VOP_MODULE_SET(vop2, vp, vpost_st_end_f1, val);
 	}
 
-	/*
-	 * BCSH[R2Y] -> POST Linebuffer[post scale] -> the background R2Y will be deal by post_dsp_out_r2y
-	 *
-	 * POST Linebuffer[post scale] -> ACM[R2Y] -> the background R2Y will be deal by ACM[R2Y]
-	 */
+}
+
+/*
+ * Program the post-DSP background R2Y enable.
+ *
+ * BCSH[R2Y] -> POST Linebuffer[post scale] -> the background R2Y will be deal by post_dsp_out_r2y
+ *
+ * POST Linebuffer[post scale] -> ACM[R2Y] -> the background R2Y will be deal by ACM[R2Y]
+ *
+ * This bit is not part of vop2_post_config() only: that function is gated
+ * on VOP_FEATURE_OVERSCAN, which no VP of RK3588 has, so the bit was
+ * never programmed and kept whatever value the bootloader left behind.
+ * It must follow the actual output format on every VP, otherwise the
+ * background (and the post-DSP path) stays RGB while the interface is
+ * switched to a YUV bus format.
+ */
+static void vop2_post_dsp_r2y_config(struct drm_crtc *crtc)
+{
+	struct vop2_video_port *vp = to_vop2_video_port(crtc);
+	struct vop2 *vop2 = vp->vop2;
+	const struct vop2_data *vop2_data = vop2->data;
+	const struct vop2_video_port_data *vp_data = &vop2_data->vp[vp->id];
+	struct rockchip_crtc_state *vcstate = to_rockchip_crtc_state(crtc->state);
+
 	if (vp_data->feature & VOP_FEATURE_POST_ACM)
 		VOP_MODULE_SET(vop2, vp, post_dsp_out_r2y, vcstate->yuv_overlay);
 	else
@@ -10939,6 +10957,8 @@ static void vop2_crtc_atomic_enable(struct drm_crtc *crtc, struct drm_atomic_sta
 	rockchip_drm_dclk_set_rate(vop2->version, vp->dclk, dclk_rate);
 	DRM_DEV_INFO(vop2->dev, "set %s to %ld, get %ld\n",
 		     __clk_get_name(vp->dclk), dclk_rate, clk_get_rate(vp->dclk));
+
+	vop2_post_dsp_r2y_config(crtc);
 
 	if (vp_data->feature & VOP_FEATURE_OVERSCAN)
 		vop2_post_config(crtc);
@@ -13713,6 +13733,62 @@ static void vop3_get_csc_info_from_bcsh(struct rockchip_crtc_state *vcstate,
 	}
 }
 
+/*
+ * True if the color space used by the window CSC / background R2Y changed.
+ * Those bits are normally programmed from the plane update path, which is
+ * not necessarily part of a commit that only flips the output format
+ * (e.g. connector color_format change, hotplug re-modeset), so they must
+ * be refreshed explicitly.
+ */
+static bool vop2_output_csc_changed(struct drm_crtc *crtc,
+				    struct drm_crtc_state *old_crtc_state)
+{
+	struct rockchip_crtc_state *vcstate = to_rockchip_crtc_state(crtc->state);
+	struct rockchip_crtc_state *old_vcstate;
+
+	if (!old_crtc_state)
+		return true;
+
+	old_vcstate = to_rockchip_crtc_state(old_crtc_state);
+
+	return vcstate->yuv_overlay != old_vcstate->yuv_overlay ||
+	       vcstate->bus_format != old_vcstate->bus_format ||
+	       vcstate->color_encoding != old_vcstate->color_encoding ||
+	       vcstate->color_range != old_vcstate->color_range;
+}
+
+/*
+ * Recompute the window CSC (y2r/r2y enable and mode) of every active plane
+ * of this CRTC for the new output color space.
+ */
+static void vop2_refresh_planes_csc(struct drm_crtc *crtc)
+{
+	struct vop2_video_port *vp = to_vop2_video_port(crtc);
+	struct vop2 *vop2 = vp->vop2;
+	struct drm_plane *plane;
+
+	drm_for_each_plane_mask(plane, crtc->dev, crtc->state->plane_mask) {
+		struct drm_plane_state *pstate = plane->state;
+		struct vop2_plane_state *vpstate;
+		struct vop2_win *win;
+
+		if (!pstate->fb || !pstate->visible)
+			continue;
+
+		vpstate = to_vop2_plane_state(pstate);
+		win = to_vop2_win(plane);
+
+		vop2_setup_csc_mode(vp, vpstate);
+		VOP_WIN_SET(vop2, win, y2r_en, vpstate->y2r_en);
+		VOP_WIN_SET(vop2, win, r2y_en, vpstate->r2y_en);
+		VOP_WIN_SET(vop2, win, csc_mode, vpstate->csc_mode);
+		if ((win->feature & WIN_FEATURE_Y2R_13BIT_DEPTH) &&
+		    !vop2_cluster_window(win))
+			VOP_WIN_SET(vop2, win, csc_13bit_en,
+				    !!(vpstate->csc_mode & CSC_BT709L_13BIT));
+	}
+}
+
 static void vop2_cfg_update(struct drm_crtc *crtc,
 			    struct drm_crtc_state *old_crtc_state)
 {
@@ -13762,8 +13838,13 @@ static void vop2_cfg_update(struct drm_crtc *crtc,
 
 	vop2_tv_config_update(crtc, old_crtc_state);
 
+	vop2_post_dsp_r2y_config(crtc);
+
 	if (vp_data->feature & VOP_FEATURE_OVERSCAN)
 		vop2_post_config(crtc);
+
+	if (vop2_output_csc_changed(crtc, old_crtc_state))
+		vop2_refresh_planes_csc(crtc);
 
 	if (vp_data->feature & VOP_FEATURE_DOVI)
 		vop2_dovi_enable(crtc);
